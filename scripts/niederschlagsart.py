@@ -384,8 +384,9 @@ def main():
         coords=dict(time=valid, lat=rg.lat.astype(np.float32), lon=rg.lon.astype(np.float32)))
     for k, v in attrs.items():
         ds[k].attrs["long_name"] = v
+    run_iso = dt.datetime.strptime(run, "%Y%m%d%H").strftime("%Y-%m-%dT%H:%M")   # ptype_fill.py erwartet ISO
     ds.attrs.update(title="Niederschlagsart nach Birk et al. (2021), Modified Bourgouin",
-                    source=f"DWD ICON-D2-RUC, Lauf {run}", run=run, regridding=f"IDW k=3 auf {a.res} Grad")
+                    source=f"DWD ICON-D2-RUC, Lauf {run_iso}", run=run_iso, regridding=f"IDW k=3 auf {a.res} Grad")
     ds.to_netcdf(a.out, encoding={k: dict(zlib=True, complevel=4) for k in ds.data_vars})
     print("gespeichert:", a.out)
 
