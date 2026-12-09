@@ -1,0 +1,183 @@
+name: Niederschlagsart (ICON-D2-RUC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Modelllauf YYYYMMDDHH (auto = neuester verfügbarer)"
+        type: string
+        default: auto
+  # schedule:
+  #   - cron: "40 * * * *"   # ICON-D2-RUC ist stündlich ab ca. :35 da
+
+concurrency:
+  group: niederschlagsart
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BASE: https://opendata.dwd.de/weather/nwp/v1/m/icon-d2-ruc/p
+  STEPS: "0 1 2"          # Vorhersageschritte (h); muss zu --steps im Python-Aufruf passen
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Lauf einmalig bestimmen (jetzt - 35 min, auf volle Stunde; sonst eine Stunde zurück)
+  # ---------------------------------------------------------------------------
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.pick.outputs.run }}
+    steps:
+      - name: Lauf bestimmen
+        id: pick
+        env:
+          RUN_INPUT: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RUN_INPUT" ] && [ "$RUN_INPUT" != "auto" ]; then
+            [[ "$RUN_INPUT" =~ ^[0-9]{10}$ ]] || { echo "::error::Lauf muss YYYYMMDDHH sein"; exit 1; }
+            RUNID=$RUN_INPUT
+          else
+            RUNID=$(date -u -d '35 minutes ago' +%Y%m%d%H)
+            for i in 1 2 3; do
+              TAG="${RUNID:0:4}-${RUNID:4:2}-${RUNID:6:2}T${RUNID:8:2}%3A00"
+              if curl -fsI "$BASE/T_2M/r/$TAG/s/PT002H00M.grib2" > /dev/null; then break; fi
+              echo "Lauf $RUNID noch nicht komplett, versuche eine Stunde früher"
+              RUNID=$(date -u -d "${RUNID:0:8} ${RUNID:8:2}:00 1 hour ago" +%Y%m%d%H)
+            done
+          fi
+          echo "Lauf: $RUNID"
+          echo "run=$RUNID" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # 2) Download (parallel) -> Berechnung + Regridding in Python
+  # ---------------------------------------------------------------------------
+  generate:
+    runs-on: ubuntu-latest
+    needs: prepare
+    timeout-minutes: 60
+    env:
+      RUNID: ${{ needs.prepare.outputs.run }}
+      DL_PARALLEL: 16
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download-Helfer
+        run: |
+          cat > dl.sh <<'SH'
+          # dl URL ZIEL  -> lädt, entpackt bz2 falls nötig, meldet Fehler in failed.txt
+          dl() {
+            local url=$1 out=$2 tmp="$2.part"
+            [ -s "$out" ] && return 0
+            mkdir -p "$(dirname "$out")"
+            if ! wget -q --tries=3 --timeout=60 -O "$tmp" "$url"; then
+              rm -f "$tmp"; echo "$url" >> "$FAILED_FILE"; return 0
+            fi
+            if [ "$(head -c3 "$tmp")" = "BZh" ]; then
+              bzip2 -dc "$tmp" > "$out" && rm -f "$tmp"
+            else
+              mv "$tmp" "$out"
+            fi
+          }
+          run_jobs() {   # run_jobs JOBFILE
+            : > failed.txt
+            export FAILED_FILE="$PWD/failed.txt"
+            xargs -P "$DL_PARALLEL" -L1 bash -c 'source ./dl.sh; dl "$0" "$1"' < "$1"
+            if [ -s failed.txt ]; then
+              echo "::error::$(wc -l < failed.txt) Downloads fehlgeschlagen, z. B.:"
+              head -5 failed.txt
+              exit 1
+            fi
+          }
+          SH
+
+      - name: Download Gitter + HHL
+        run: |
+          set -euo pipefail
+          source ./dl.sh
+          RUNTAG="${RUNID:0:4}-${RUNID:4:2}-${RUNID:6:2}T${RUNID:8:2}%3A00"
+          J=jobs_inv.txt; : > "$J"
+          for P in CLAT CLON; do
+            echo "$BASE/$P/r/$RUNTAG/s/PT000H00M.grib2 icon_cache/invariant/$P/L0.grib2" >> "$J"
+          done
+          for ((k=1; k<=66; k++)); do
+            echo "$BASE/HHL/lvt1/150/lv1/$k/r/$RUNTAG/s/PT000H00M.grib2 icon_cache/invariant/HHL/L$k.grib2" >> "$J"
+          done
+          run_jobs "$J"
+
+      - name: Download Felder
+        run: |
+          set -euo pipefail
+          source ./dl.sh
+          RUNTAG="${RUNID:0:4}-${RUNID:4:2}-${RUNID:6:2}T${RUNID:8:2}%3A00"
+          # benötigte Modellebenen (Obergrenze ~9000 m) kommen aus dem Python-Skript
+          LEVELS=$(python scripts/niederschlagsart.py --print-levels --cache icon_cache)
+          echo "Ebenen: $LEVELS"
+          J=jobs.txt; : > "$J"
+          for S in $STEPS; do
+            ST=$(printf "PT%03dH00M" "$S")
+            for P in T_2M QV_2M PS; do
+              echo "$BASE/$P/r/$RUNTAG/s/$ST.grib2 icon_cache/$RUNID/$P/L0_s$S.grib2" >> "$J"
+            done
+            for P in T P QV; do
+              for L in $LEVELS; do
+                echo "$BASE/$P/lvt1/150/lv1/$L/r/$RUNTAG/s/$ST.grib2 icon_cache/$RUNID/$P/L${L}_s$S.grib2" >> "$J"
+              done
+            done
+          done
+          echo "$(wc -l < "$J") Dateien"
+          run_jobs "$J"
+          echo "✅ Download fertig: $(find icon_cache -name '*.grib2' | wc -l) Dateien"
+
+      - name: Berechnung + Regridding
+        run: |
+          python scripts/niederschlagsart.py \
+            --run "$RUNID" --steps "${STEPS// /,}" --cache icon_cache --out niederschlagsart.nc
+          ls -lh niederschlagsart.nc
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: niederschlagsart
+          path: niederschlagsart.nc
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3) Ergebnis nach R2 hochladen
+  # ---------------------------------------------------------------------------
+  deploy_to_r2:
+    runs-on: ubuntu-latest
+    needs: [prepare, generate]
+    timeout-minutes: 10
+    env:
+      RUNID: ${{ needs.prepare.outputs.run }}
+      BUCKET: ${{ secrets.PTYPE_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.PTYPE_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.PTYPE_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      R2_ENDPOINT: https://${{ secrets.PTYPE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: niederschlagsart
+          path: out
+
+      - name: Upload to R2
+        run: |
+          aws s3 cp out/niederschlagsart.nc "s3://$BUCKET/niederschlagsart/niederschlagsart.nc" \
+            --endpoint-url "$R2_ENDPOINT"
