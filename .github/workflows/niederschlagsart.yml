@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run:
-        description: "Modelllauf YYYYMMDDHH (auto = neuester verfügbarer)"
+        description: "Modelllauf YYYYMMDDHH (auto = aktuelle UTC-Stunde, sonst früher)"
         type: string
         default: auto
   # schedule:
@@ -23,7 +23,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) Lauf einmalig bestimmen (jetzt - 35 min, auf volle Stunde; sonst eine Stunde zurück)
+  # 1) Lauf einmalig bestimmen (aktuelle UTC-Stunde; sonst bis zu 2 Stunden zurück)
   # ---------------------------------------------------------------------------
   prepare:
     runs-on: ubuntu-latest
@@ -41,7 +41,8 @@ jobs:
             [[ "$RUN_INPUT" =~ ^[0-9]{10}$ ]] || { echo "::error::Lauf muss YYYYMMDDHH sein"; exit 1; }
             RUNID=$RUN_INPUT
           else
-            RUNID=$(date -u -d '35 minutes ago' +%Y%m%d%H)
+            # Aktuelle UTC-Stunde = Run (z. B. 15:32 UTC -> Run 15)
+            RUNID=$(date -u +%Y%m%d%H)
             for i in 1 2 3; do
               TAG="${RUNID:0:4}-${RUNID:4:2}-${RUNID:6:2}T${RUNID:8:2}%3A00"
               if curl -fsI "$BASE/T_2M/r/$TAG/s/PT002H00M.grib2" > /dev/null; then break; fi
