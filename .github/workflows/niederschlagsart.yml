@@ -139,6 +139,13 @@ jobs:
               done
             done
           done
+          # WW hat keinen Schritt 0: fuer diese Stunde Schritt 1 des vorherigen Laufs (gleiche Zeit)
+          PREV=$(date -u -d "${RUNID:0:8} ${RUNID:8:2}:00 1 hour ago" +%Y-%m-%dT%H%%3A00)
+          for S in $STEPS; do
+            if [ "$S" = "0" ]; then TAG=$PREV; LEAD=1; else TAG=$RUNTAG; LEAD=$S; fi
+            ST=$(printf "PT%03dH00M" "$LEAD")
+            echo "$BASE/WW/r/$TAG/s/$ST.grib2 icon_cache/$RUNID/WW/L0_s$S.grib2" >> "$J"
+          done
           echo "$(wc -l < "$J") Dateien"
           run_jobs "$J"
           echo "✅ Download fertig: $(find icon_cache -name '*.grib2' | wc -l) Dateien"
@@ -148,6 +155,14 @@ jobs:
           python scripts/niederschlagsart.py \
             --run "$RUNID" --steps "${STEPS// /,}" --cache icon_cache --out niederschlagsart.nc
           ls -lh niederschlagsart.nc
+
+      - name: Upload Satellitenbilder (zum Pruefen der Farben)
+        uses: actions/upload-artifact@v7
+        with:
+          name: satellitenbilder
+          path: "*.png"
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
