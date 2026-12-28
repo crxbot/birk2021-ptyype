@@ -3,7 +3,7 @@
 Niederschlagsart aus ICON-D2-RUC nach Birk et al. (2021, Wea. Forecasting 36, 425-438)
 ("Modified Bourgouin").
 
-Die ICON-Daten laedt dieses Skript nicht selbst (nur die zwei EUMETSAT-Bilder). Der Download passiert im Workflow
+Dieses Skript laedt NICHTS mehr herunter. Der Download passiert im Workflow
 (.github/workflows/niederschlagsart.yml) in den Cache-Ordner. Hier nur:
   1. GRIB2-Dateien aus dem Cache lesen
   2. Algorithmus auf dem ORIGINAL-Dreiecksgitter (Spalte fuer Spalte, vektorisiert)
@@ -24,7 +24,6 @@ Aufruf:
 """
 import argparse
 import datetime as dt
-import io
 import re
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -41,10 +40,6 @@ RH_ICE_MIN = 0.75          # Schwelle fuer "saturierte" Schicht (Birk, Abschn. 3
 MIN_CLOUD_DEPTH = 1000.0   # m, Mindestdicke Niederschlagsschicht
 MAX_DRY_GAP = 1500.0       # m, Sublimationsschicht
 NHALF = 66                 # ICON-D2: 65 Modellebenen = 66 Halbebenen (HHL)
-WMS = "https://view.eumetsat.int/geoserver/wms"
-NIGHT_SUN_DEG = -6.0
-DELAY_MIN = 20             # so alt muss ein Satellitenbild sein, damit es sicher vorliegt
-
 
 # ----------------------------------------------------------------------------------------------
 # Cache lesen
@@ -288,86 +283,6 @@ class Regridder:
 
 
 # ----------------------------------------------------------------------------------------------
-# Nebel: ICON + EUMETSAT
-# ----------------------------------------------------------------------------------------------
-def slot(now, step_min):
-    t = now - dt.timedelta(minutes=DELAY_MIN)
-    return t.replace(minute=t.minute // step_min * step_min, second=0, microsecond=0)
-
-
-def sun_elevation(t, lat=51.0, lon=10.0):
-    day = t.timetuple().tm_yday
-    decl = np.radians(-23.44) * np.cos(2 * np.pi * (day + 10) / 365)
-    hour = np.radians((t.hour + t.minute / 60 + lon / 15 - 12) * 15)
-    la = np.radians(lat)
-    return float(np.degrees(np.arcsin(np.sin(la) * np.sin(decl) + np.cos(la) * np.cos(decl) * np.cos(hour))))
-
-
-def fetch(layer, t, lat, lon):
-    """RGB-Bild genau auf dem nc-Gitter (Zeile 0 = Sueden, wie lat)."""
-    dy, dx = lat[1] - lat[0], lon[1] - lon[0]
-    import requests
-    from PIL import Image
-    r = requests.get(WMS, timeout=90, params={
-        "service": "WMS", "version": "1.3.0", "request": "GetMap", "layers": layer, "styles": "",
-        "crs": "CRS:84", "format": "image/png", "time": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "bbox": f"{lon[0] - dx / 2},{lat[0] - dy / 2},{lon[-1] + dx / 2},{lat[-1] + dy / 2}",
-        "width": lon.size, "height": lat.size})
-    r.raise_for_status()
-    if not r.headers.get("content-type", "").startswith("image/"):
-        raise RuntimeError(f"{layer}: kein Bild: {r.text[:300]}")
-    img = Image.open(io.BytesIO(r.content)).convert("RGB")
-    img.save(layer.replace(":", "_") + ".png")          # zum Pruefen der Farben
-    return np.asarray(img, np.int16)[::-1]
-
-
-def is_clear(rgb):
-    """clm: klar = deutlich gruen (Land) oder blau (Wasser). Weiss/Schwarz bleibt unberuehrt."""
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    return ((g - r > 60) & (g - b > 60)) | ((b - r > 60) & (b - g > 60))
-
-
-def is_night_fog(rgb):
-    """rgb_fog: Nebel/tiefer Stratus ist nachts hellgruen. Schwellen sind geschaetzt!"""
-    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    return (g >= 150) & (g - r >= 30) & (g >= b)
-
-
-def add_satellite_fog(ds):
-    """Variable "fog" = ICON WW 45/48, mit msg_fes:clm bereinigt, nachts mit mtg_fd:rgb_fog ergaenzt.
-    Faellt ein Satellitenbild aus, bleibt es fuer diesen Teil beim ICON-Nebel."""
-    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
-    t_clm = slot(now, 15)
-    i = int(np.argmin(np.abs(ds["time"].values - np.datetime64(t_clm, "ns"))))
-    lat, lon = ds["lat"].values.astype(float), ds["lon"].values.astype(float)
-    fog = np.isin(ds["ww"].values[i], (45, 48))
-    stats = {"icon_fog_pixels": int(fog.sum())}
-
-    clear = np.zeros(fog.shape, bool)
-    try:
-        clear = is_clear(fetch("msg_fes:clm", t_clm, lat, lon))
-        stats["removed_cloud_clear_pixels"] = int((fog & clear).sum())
-        fog &= ~clear
-    except Exception as e:                      # Satellit darf den Lauf nie abbrechen
-        print(f"Warnung: Wolkenmaske fehlt ({e})")
-
-    if sun_elevation(now) < NIGHT_SUN_DEG:
-        try:
-            add = is_night_fog(fetch("mtg_fd:rgb_fog", slot(now, 10), lat, lon)) & ~clear & ~fog
-            stats["added_rgb_fog_pixels"] = int(add.sum())
-            fog |= add
-        except Exception as e:
-            print(f"Warnung: rgb_fog fehlt ({e})")
-
-    stats["final_fog_pixels"] = int(fog.sum())
-    ds = ds.assign_coords(fog_time=[np.datetime64(t_clm, "ns")])
-    ds["fog"] = (("fog_time", "lat", "lon"), fog[None].astype(np.uint8))
-    ds.attrs.update(stats)
-    print("Nebel:", stats)
-    return ds
-
-
-# ----------------------------------------------------------------------------------------------
 # Hauptprogramm
 # ----------------------------------------------------------------------------------------------
 _CTX = {}      # wird in main() gesetzt; Kindprozesse erben es per fork
@@ -476,7 +391,6 @@ def main():
     run_iso = dt.datetime.strptime(run, "%Y%m%d%H").strftime("%Y-%m-%dT%H:%M")   # ptype_fill.py erwartet ISO
     ds.attrs.update(title="Niederschlagsart nach Birk et al. (2021), Modified Bourgouin",
                     source=f"DWD ICON-D2-RUC, Lauf {run_iso}", run=run_iso, regridding=f"IDW k=3 auf {a.res} Grad")
-    ds = add_satellite_fog(ds)
     ds.to_netcdf(a.out, encoding={k: dict(zlib=True, complevel=4) for k in ds.data_vars})
     print("gespeichert:", a.out)
 

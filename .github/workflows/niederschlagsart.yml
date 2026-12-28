@@ -156,14 +156,6 @@ jobs:
             --run "$RUNID" --steps "${STEPS// /,}" --cache icon_cache --out niederschlagsart.nc
           ls -lh niederschlagsart.nc
 
-      - name: Upload Satellitenbilder (zum Pruefen der Farben)
-        uses: actions/upload-artifact@v7
-        with:
-          name: satellitenbilder
-          path: "*.png"
-          retention-days: 1
-          if-no-files-found: ignore
-
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
