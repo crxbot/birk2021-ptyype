@@ -251,30 +251,15 @@ def compute_ptype(t_c, p_hpa, qv, z, chunk=60000):
 # ----------------------------------------------------------------------------------------------
 # Nebel (inkl. Reifnebel)
 # ----------------------------------------------------------------------------------------------
-def berechne_nebel(qc_65, clc_65, rh_2m, u_10m, v_10m, mit_sichtweite=True):
+def berechne_nebel(qc_65, clc_65, rh_2m, u_10m, v_10m):
     """Rueckgabe je Zelle: 0 = kein Nebel, 45 = Nebel (auch Reifnebel)."""
-    # 1. Wind & Sichtweite berechnen
     wind = np.sqrt(u_10m**2 + v_10m**2)
-    lwc = qc_65 * 1225.0  # Umrechnung kg/kg in g/m3
-    # Die Kunkel-Formel liefert km, deshalb * 1000 -> Meter
-    with np.errstate(invalid="ignore", divide="ignore"):
-        sichtweite = np.where(
-            lwc > 1e-5,
-            3.912 / (144.7 * (lwc ** 0.88)) * 1000.0,
-            10000.0,
-        )
-
-    # 2. Nebel-Bedingung pruefen
     ist_nebel = (
         (qc_65 > 1e-7) &
         (clc_65 > 50.0) &
         (rh_2m >= 93.0) &
         (wind < 5.0)
     )
-    if mit_sichtweite:
-        ist_nebel &= sichtweite < 1000.0
-
-    # 3. Ergebnis-Code
     return np.where(ist_nebel, 45, 0)
 
 
@@ -352,8 +337,7 @@ def process_step(step):
         read_grib(field_path(cache, run, "CLC", step, FOG_LEVEL)),
         read_grib(field_path(cache, run, "RELHUM_2M", step)),
         read_grib(field_path(cache, run, "U_10M", step)),
-        read_grib(field_path(cache, run, "V_10M", step)),
-        mit_sichtweite=c["mit_sichtweite"])
+        read_grib(field_path(cache, run, "V_10M", step)))
     fields["fog"] = rg(fog.astype(np.float32), nearest=True)
     return step, fields
 
@@ -383,8 +367,6 @@ def main():
     ap.add_argument("--cache", default="icon_cache")
     ap.add_argument("--out", default="niederschlagsart.nc")
     ap.add_argument("--fog-out", default="fog.nc")
-    ap.add_argument("--no-fog", action="store_true",
-                    help="fog.nc ohne Sichtweiten-Bedingung berechnen")
     ap.add_argument("--print-levels", action="store_true",
                     help="nur die benoetigten Modellebenen (aus HHL im Cache) ausgeben und beenden")
     a = ap.parse_args()
@@ -409,8 +391,8 @@ def main():
     rg = Regridder(read_grib(inv_path(a.cache, "CLAT")), read_grib(inv_path(a.cache, "CLON")), res=a.res)
     print(f"Zielgitter {rg.shape[1]} x {rg.shape[0]} (lon x lat)")
 
-    _CTX.update(cache=a.cache, run=run, levels=levels, z_full=z_full, z_sfc=z_sfc, rg=rg,
-                mit_sichtweite=not a.no_fog)
+    _CTX.update(cache=a.cache, run=run, levels=levels, z_full=z_full, z_sfc=z_sfc, rg=rg)
+
     nproc = max(1, min(a.procs or len(steps), len(steps)))
     print(f"Berechnung + Regridding: {len(steps)} Schritte, {nproc} Prozesse parallel")
     out = run_steps(steps, nproc)
@@ -439,7 +421,6 @@ def main():
     fog_ds = xr.Dataset({"fog": (("time", "lat", "lon"), fog)}, coords=ds.coords)
     fog_ds["fog"].attrs["long_name"] = "45=Nebel (inkl. Reifnebel), 0=kein Nebel"
     fog_ds.attrs.update(title="Nebel", source=ds.attrs["source"], run=run_iso,
-                        sichtweiten_bedingung="nein" if a.no_fog else "ja (< 1000 m)",
                         regridding=f"naechster Nachbar auf {a.res} Grad")
     fog_ds.to_netcdf(a.fog_out, encoding={"fog": dict(zlib=True, complevel=4)})
     print("gespeichert:", a.fog_out)
