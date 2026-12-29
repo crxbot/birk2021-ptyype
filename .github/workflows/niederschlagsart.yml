@@ -139,12 +139,17 @@ jobs:
               done
             done
           done
-          # WW hat keinen Schritt 0: fuer diese Stunde Schritt 1 des vorherigen Laufs (gleiche Zeit)
-          PREV=$(date -u -d "${RUNID:0:8} ${RUNID:8:2}:00 1 hour ago" +%Y-%m-%dT%H%%3A00)
+          # Nebel: QC, CLC nur Modellebene 65; Bodenfelder (T_2M ist oben schon dabei)
+          MODELLFLAECHE="QC CLC"
+          BODEN="RELHUM_2M U_10M V_10M"
           for S in $STEPS; do
-            if [ "$S" = "0" ]; then TAG=$PREV; LEAD=1; else TAG=$RUNTAG; LEAD=$S; fi
-            ST=$(printf "PT%03dH00M" "$LEAD")
-            echo "$BASE/WW/r/$TAG/s/$ST.grib2 icon_cache/$RUNID/WW/L0_s$S.grib2" >> "$J"
+            ST=$(printf "PT%03dH00M" "$S")
+            for P in $MODELLFLAECHE; do
+              echo "$BASE/$P/lvt1/150/lv1/65/r/$RUNTAG/s/$ST.grib2 icon_cache/$RUNID/$P/L65_s$S.grib2" >> "$J"
+            done
+            for P in $BODEN; do
+              echo "$BASE/$P/r/$RUNTAG/s/$ST.grib2 icon_cache/$RUNID/$P/L0_s$S.grib2" >> "$J"
+            done
           done
           echo "$(wc -l < "$J") Dateien"
           run_jobs "$J"
@@ -153,14 +158,16 @@ jobs:
       - name: Berechnung + Regridding
         run: |
           python scripts/niederschlagsart.py \
-            --run "$RUNID" --steps "${STEPS// /,}" --cache icon_cache --out niederschlagsart.nc
-          ls -lh niederschlagsart.nc
+            --run "$RUNID" --steps "${STEPS// /,}" --cache icon_cache --out niederschlagsart.nc --fog-out fog.nc
+          ls -lh niederschlagsart.nc fog.nc
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: niederschlagsart
-          path: niederschlagsart.nc
+          path: |
+            niederschlagsart.nc
+            fog.nc
           retention-days: 1
           if-no-files-found: error
 
@@ -188,4 +195,6 @@ jobs:
       - name: Upload to R2
         run: |
           aws s3 cp out/niederschlagsart.nc "s3://$BUCKET/niederschlagsart/niederschlagsart.nc" \
+            --endpoint-url "$R2_ENDPOINT"
+          aws s3 cp out/fog.nc "s3://$BUCKET/fog/fog.nc" \
             --endpoint-url "$R2_ENDPOINT"

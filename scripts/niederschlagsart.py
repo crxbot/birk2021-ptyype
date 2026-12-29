@@ -8,13 +8,14 @@ Dieses Skript laedt NICHTS mehr herunter. Der Download passiert im Workflow
   1. GRIB2-Dateien aus dem Cache lesen
   2. Algorithmus auf dem ORIGINAL-Dreiecksgitter (Spalte fuer Spalte, vektorisiert)
   3. Regridding mit CLAT/CLON auf ein regelmaessiges Lat/Lon-Gitter
-  4. Speichern als niederschlagsart.nc (inkl. Variable "ww": Nebel 45/48 aus ICON-D2-RUC, sonst 0)
+  4. Speichern als niederschlagsart.nc
+     und als fog.nc (eigene Nebelberechnung: 45=Nebel oder Reifnebel, 0=kein Nebel)
 
 Erwartetes Cache-Layout (--cache, Standard icon_cache):
   invariant/CLAT/L0.grib2   invariant/CLON/L0.grib2   invariant/HHL/L1.grib2 ... L66.grib2
   <YYYYMMDDHH>/T/L<lev>_s<step>.grib2     (3D: T, P, QV, je Modellebene)
-  <YYYYMMDDHH>/T_2M/L0_s<step>.grib2      (2D: T_2M, QV_2M, PS, WW)
-  WW hat keinen Schritt 0: WW/L0_s0.grib2 ist Schritt 1 des vorherigen Laufs.
+  <YYYYMMDDHH>/T_2M/L0_s<step>.grib2      (2D: T_2M, QV_2M, PS, RELHUM_2M, U_10M, V_10M)
+  <YYYYMMDDHH>/QC/L65_s<step>.grib2      (Nebel: QC, CLC nur Modellebene 65)
 
 Wichtig: Der Algorithmus ist nichtlinear. Deshalb wird ZUERST gerechnet und DANACH regriddet.
 
@@ -40,6 +41,7 @@ RH_ICE_MIN = 0.75          # Schwelle fuer "saturierte" Schicht (Birk, Abschn. 3
 MIN_CLOUD_DEPTH = 1000.0   # m, Mindestdicke Niederschlagsschicht
 MAX_DRY_GAP = 1500.0       # m, Sublimationsschicht
 NHALF = 66                 # ICON-D2: 65 Modellebenen = 66 Halbebenen (HHL)
+FOG_LEVEL = 65             # unterste Modellebene (QC, CLC fuer den Nebel)
 
 # ----------------------------------------------------------------------------------------------
 # Cache lesen
@@ -247,6 +249,36 @@ def compute_ptype(t_c, p_hpa, qv, z, chunk=60000):
 
 
 # ----------------------------------------------------------------------------------------------
+# Nebel (inkl. Reifnebel)
+# ----------------------------------------------------------------------------------------------
+def berechne_nebel(qc_65, clc_65, rh_2m, u_10m, v_10m, mit_sichtweite=True):
+    """Rueckgabe je Zelle: 0 = kein Nebel, 45 = Nebel (auch Reifnebel)."""
+    # 1. Wind & Sichtweite berechnen
+    wind = np.sqrt(u_10m**2 + v_10m**2)
+    lwc = qc_65 * 1225.0  # Umrechnung kg/kg in g/m3
+    # Die Kunkel-Formel liefert km, deshalb * 1000 -> Meter
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sichtweite = np.where(
+            lwc > 1e-5,
+            3.912 / (144.7 * (lwc ** 0.88)) * 1000.0,
+            10000.0,
+        )
+
+    # 2. Nebel-Bedingung pruefen
+    ist_nebel = (
+        (qc_65 > 1e-7) &
+        (clc_65 > 50.0) &
+        (rh_2m >= 93.0) &
+        (wind < 5.0)
+    )
+    if mit_sichtweite:
+        ist_nebel &= sichtweite < 1000.0
+
+    # 3. Ergebnis-Code
+    return np.where(ist_nebel, 45, 0)
+
+
+# ----------------------------------------------------------------------------------------------
 # Regridding Dreiecksgitter -> Lat/Lon (CLAT/CLON), Gewichte werden einmal berechnet
 # ----------------------------------------------------------------------------------------------
 class Regridder:
@@ -314,9 +346,15 @@ def process_step(step):
     stack4 = np.stack([res["prob_rain"], res["prob_snow"], res["prob_fzra"], res["prob_pl"]], 1)
     dom = np.where(np.isnan(stack4).any(1), -1, np.nanargmax(np.nan_to_num(stack4, nan=-1), axis=1))
     fields["ptype_dominant"] = rg(dom.astype(np.float32), nearest=True)
-    # Nebel: nur WW 45/48 behalten (Kategorie -> naechster Nachbar)
-    ww = np.rint(read_grib(field_path(cache, run, "WW", step)))
-    fields["ww"] = rg(np.where(np.isin(ww, (45, 48)), ww, 0).astype(np.float32), nearest=True)
+    # eigene Nebelberechnung (erst auf dem Dreiecksgitter, dann naechster Nachbar) -> fog.nc
+    fog = berechne_nebel(
+        read_grib(field_path(cache, run, "QC", step, FOG_LEVEL)),
+        read_grib(field_path(cache, run, "CLC", step, FOG_LEVEL)),
+        read_grib(field_path(cache, run, "RELHUM_2M", step)),
+        read_grib(field_path(cache, run, "U_10M", step)),
+        read_grib(field_path(cache, run, "V_10M", step)),
+        mit_sichtweite=c["mit_sichtweite"])
+    fields["fog"] = rg(fog.astype(np.float32), nearest=True)
     return step, fields
 
 
@@ -344,6 +382,9 @@ def main():
     ap.add_argument("--procs", type=int, default=0, help="Prozesse (0 = ein Prozess pro Schritt)")
     ap.add_argument("--cache", default="icon_cache")
     ap.add_argument("--out", default="niederschlagsart.nc")
+    ap.add_argument("--fog-out", default="fog.nc")
+    ap.add_argument("--no-fog", action="store_true",
+                    help="fog.nc ohne Sichtweiten-Bedingung berechnen")
     ap.add_argument("--print-levels", action="store_true",
                     help="nur die benoetigten Modellebenen (aus HHL im Cache) ausgeben und beenden")
     a = ap.parse_args()
@@ -368,11 +409,13 @@ def main():
     rg = Regridder(read_grib(inv_path(a.cache, "CLAT")), read_grib(inv_path(a.cache, "CLON")), res=a.res)
     print(f"Zielgitter {rg.shape[1]} x {rg.shape[0]} (lon x lat)")
 
-    _CTX.update(cache=a.cache, run=run, levels=levels, z_full=z_full, z_sfc=z_sfc, rg=rg)
+    _CTX.update(cache=a.cache, run=run, levels=levels, z_full=z_full, z_sfc=z_sfc, rg=rg,
+                mit_sichtweite=not a.no_fog)
     nproc = max(1, min(a.procs or len(steps), len(steps)))
     print(f"Berechnung + Regridding: {len(steps)} Schritte, {nproc} Prozesse parallel")
     out = run_steps(steps, nproc)
     results = [f for _, f in sorted(out, key=lambda x: x[0])]
+    fog = np.stack([r.pop("fog") for r in results])      # kommt in eine eigene Datei
 
     valid = [np.datetime64(dt.datetime.strptime(run, "%Y%m%d%H") + dt.timedelta(hours=s)) for s in steps]
     attrs = dict(
@@ -381,8 +424,7 @@ def main():
         prob_ice="Wahrscheinlichkeit Eiskeime (%)", me_total="Schmelzenergie gesamte Saeule (J/kg)",
         me_aloft="Schmelzenergie der Warmschicht in der Hoehe (J/kg)",
         re="Gefrierenergie der Kaltschicht unter der Warmschicht (J/kg)", tw_sfc="Feuchtkugeltemp. 2 m (degC)",
-        ptype_dominant="dominanter Typ: 0=RA 1=SN 2=FZRA 3=PL, -1=kein Niederschlagsschicht",
-        ww="Nebel aus ICON-D2-RUC WW: 45=Nebel, 48=Reifnebel, 0=kein Nebel")
+        ptype_dominant="dominanter Typ: 0=RA 1=SN 2=FZRA 3=PL, -1=kein Niederschlagsschicht")
     ds = xr.Dataset(
         {k: (("time", "lat", "lon"), np.stack([r[k] for r in results])) for k in results[0]},
         coords=dict(time=valid, lat=rg.lat.astype(np.float32), lon=rg.lon.astype(np.float32)))
@@ -393,6 +435,14 @@ def main():
                     source=f"DWD ICON-D2-RUC, Lauf {run_iso}", run=run_iso, regridding=f"IDW k=3 auf {a.res} Grad")
     ds.to_netcdf(a.out, encoding={k: dict(zlib=True, complevel=4) for k in ds.data_vars})
     print("gespeichert:", a.out)
+
+    fog_ds = xr.Dataset({"fog": (("time", "lat", "lon"), fog)}, coords=ds.coords)
+    fog_ds["fog"].attrs["long_name"] = "45=Nebel (inkl. Reifnebel), 0=kein Nebel"
+    fog_ds.attrs.update(title="Nebel", source=ds.attrs["source"], run=run_iso,
+                        sichtweiten_bedingung="nein" if a.no_fog else "ja (< 1000 m)",
+                        regridding=f"naechster Nachbar auf {a.res} Grad")
+    fog_ds.to_netcdf(a.fog_out, encoding={"fog": dict(zlib=True, complevel=4)})
+    print("gespeichert:", a.fog_out)
 
 
 if __name__ == "__main__":
