@@ -252,15 +252,14 @@ def compute_ptype(t_c, p_hpa, qv, z, chunk=60000):
 # Nebel (inkl. Reifnebel)
 # ----------------------------------------------------------------------------------------------
 def berechne_nebel(qc_65, clc_65, rh_2m, u_10m, v_10m):
-    """Rueckgabe je Zelle: 0 = kein Nebel, 45 = Nebel (auch Reifnebel)."""
+    """Nebel-Wert je Zelle von 0 bis 100. 50 entspricht den bisherigen Schwellen."""
     wind = np.sqrt(u_10m**2 + v_10m**2)
-    ist_nebel = (
-        (qc_65 > 1e-7) &
-        (clc_65 > 50.0) &
-        (rh_2m >= 93.0) &
-        (wind < 5.0)
-    )
-    return np.where(ist_nebel, 45, 0)
+    f_qc = np.clip(qc_65 / 2e-7, 0, 1)              # 50 % bei 1e-7
+    f_clc = np.clip((clc_65 - 20.0) / 60.0, 0, 1)   # 50 % bei 50 %
+    f_rh = np.clip((rh_2m - 88.0) / 10.0, 0, 1)     # 50 % bei 93 %
+    f_wind = np.clip((7.0 - wind) / 4.0, 0, 1)      # 50 % bei 5 m/s
+    wert = np.minimum.reduce([f_qc, f_clc, f_rh, f_wind]) * 100.0
+    return np.nan_to_num(wert, nan=0.0)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -338,7 +337,7 @@ def process_step(step):
         read_grib(field_path(cache, run, "RELHUM_2M", step)),
         read_grib(field_path(cache, run, "U_10M", step)),
         read_grib(field_path(cache, run, "V_10M", step)))
-    fields["fog"] = rg(fog.astype(np.float32), nearest=True)
+    fields["fog"] = rg(fog.astype(np.float32))
     return step, fields
 
 
@@ -419,10 +418,11 @@ def main():
     print("gespeichert:", a.out)
 
     fog_ds = xr.Dataset({"fog": (("time", "lat", "lon"), fog)}, coords=ds.coords)
-    fog_ds["fog"].attrs["long_name"] = "45=Nebel (inkl. Reifnebel), 0=kein Nebel"
+    fog_ds = fog_ds.rename(fog="fog_prob")
+    fog_ds["fog_prob"].attrs["long_name"] = "Nebel-Wert 0-100 (inkl. Reifnebel)"
     fog_ds.attrs.update(title="Nebel", source=ds.attrs["source"], run=run_iso,
-                        regridding=f"naechster Nachbar auf {a.res} Grad")
-    fog_ds.to_netcdf(a.fog_out, encoding={"fog": dict(zlib=True, complevel=4)})
+                        regridding=f"IDW k=3 auf {a.res} Grad")
+    fog_ds.to_netcdf(a.fog_out, encoding={"fog_prob": dict(zlib=True, complevel=4)})
     print("gespeichert:", a.fog_out)
 
 
